@@ -169,7 +169,7 @@ def score(miner_submission: MinerSubmission, ground_truth: GroundTruth, bam: str
             f1_score=f1,
             response_time=miner_submission.response_time,
             final_score=score_val,
-            log="",
+            log=f"Scored with {len(tp)} TP, {len(fp)} FP, {len(fn)} FN. Precision: {p:.4f}, Recall: {r:.4f}, F1: {f1:.4f}, Final Score: {score_val:.4f}\n\nMiner VCF\n{miner_origin_vcf[:300]}\n...",
         )
 
         return miner_score
@@ -182,5 +182,5 @@ def score(miner_submission: MinerSubmission, ground_truth: GroundTruth, bam: str
             f1_score=0.0,
             response_time=miner_submission.response_time,
             final_score=0.0,
-            log=f"{e}",
+            log=f"Error: {e}",
         )
