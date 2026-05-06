@@ -23,6 +23,7 @@ class GenomicsTaskSynapse(bt.Synapse):
     elapsed_time: Optional[float] = None
     answer_json: Optional[Dict[str, Any]] = None  # Structured answer JSON
     signature: Optional[str] = None  # Cryptographic signature
+    error: Optional[str] = None  # Set when miner forward fails validation / IO
 
     def deserialize(self) -> bt.Synapse:
         """Deserialize the GenomicsTaskSynapse Object."""

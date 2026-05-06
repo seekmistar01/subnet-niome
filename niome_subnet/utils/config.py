@@ -176,6 +176,27 @@ def add_miner_args(cls, parser):
         help="Wandb entity to log to.",
     )
 
+    parser.add_argument(
+        "--neuron.reference_fasta",
+        type=str,
+        default="",
+        help=(
+            "Absolute or repo-relative path to reference FASTA for NIOME variant calling. "
+            "Empty uses NIOME_REFERENCE_FASTA, then <repo>/references/chr7.fa."
+        ),
+    )
+
+    parser.add_argument(
+        "--neuron.precomputed_vcf_dir",
+        type=str,
+        default="",
+        help=(
+            "Directory containing precomputed VCF files named {task_id}.vcf. "
+            "The miner serves these in forward() (no alignment at request time). "
+            "Empty uses NIOME_PRECOMPUTED_VCF_DIR, then /root/subnet55/vcfs."
+        ),
+    )
+
 
 def add_validator_args(cls, parser):
     """Add validator specific arguments to the parser."""

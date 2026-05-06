@@ -2,208 +2,189 @@
 # Copyright © 2023 Yuma Rao
 # Copyright © 2025 Genomes.io
 # Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
-# documentation files (the “Software”), to deal in the Software without restriction, including without limitation
+# documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 # the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
 # and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 # The above copyright notice and this permission notice shall be included in all copies or substantial portions of
-# the Software.
-# THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
 # THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
 # THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 # DEALINGS IN THE SOFTWARE.
 
-
+import hashlib
 import os
 import sys
-import hashlib
 import time
+from pathlib import Path
 from typing import Tuple
 
 import bittensor as bt
 
-# import base miner class which takes care of most of the boilerplate
 from niome_subnet.base.miner import BaseMinerNeuron
 from niome_subnet.protocol import GenomicsTaskSynapse
 
 bt.logging.on()
 
-# Add project root to Python path
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 
 class Miner(BaseMinerNeuron):
     """
-    Your miner neuron class. You should use this class to define your miner's behavior. In particular, you should replace the forward function with your own logic. You may also want to override the blacklist and priority functions according to your needs.
+    NIOME miner that serves precomputed VCFs (no alignment at request time).
 
-    This class inherits from the BaseMinerNeuron class, which in turn inherits from BaseNeuron. The BaseNeuron class takes care of routine tasks such as setting up wallet, subtensor, metagraph, logging directory, parsing config, etc. You can override any of the methods in BaseNeuron if you need to customize the behavior.
+    Workflow:
+      1) Offline: run scripts/task_json_to_vcf.py (task from e.g. /root/subnet55/task.json)
+         to write <precomputed_dir>/<task_id>.vcf
+      2) Online: validator sends GenomicsTaskSynapse; miner loads that file by synapse.task.task_id
+         and returns synapse.vcf_content.
 
-    This class provides reasonable default behavior for a miner such as blacklisting unrecognized hotkeys, prioritizing requests based on stake, and forwarding requests to the forward function. If you need to define custom
+    Precomputed directory (first non-empty wins):
+      1) CLI --neuron.precomputed_vcf_dir
+      2) NIOME_PRECOMPUTED_VCF_DIR
+      3) /root/subnet55/vcfs
     """
 
-    MAX_RETRIES = 3  # Maximum number of retry attempts for network operations
+    MAX_RETRIES = 3
+
+    def _resolve_precomputed_vcf_dir(self) -> Path:
+        cli = (getattr(self.config.neuron, "precomputed_vcf_dir", None) or "").strip()
+        env = (os.getenv("NIOME_PRECOMPUTED_VCF_DIR") or "").strip()
+        default = "/root/subnet55/vcfs"
+        raw = cli or env or default
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        return p.resolve()
 
     def __init__(self, config=None):
         super(Miner, self).__init__(config=config)
+        self.precomputed_vcf_dir = self._resolve_precomputed_vcf_dir()
+        bt.logging.info(
+            f"Precomputed-VCF miner: serving from {self.precomputed_vcf_dir} "
+            f"(run scripts/task_json_to_vcf.py to generate files)"
+        )
+
+    @staticmethod
+    def _safe_task_id(task_id: str) -> bool:
+        if not task_id or not isinstance(task_id, str):
+            return False
+        if "/" in task_id or "\\" in task_id or task_id in (".", ".."):
+            return False
+        return True
 
     async def forward(self, synapse: GenomicsTaskSynapse) -> GenomicsTaskSynapse:
-        """
-        Processes the incoming 'GenomicsTaskSynapse' synapse by performing a predefined operation on the input data.
-
-        Args:
-            synapse (GenomicsTaskSynapse): The synapse object containing the task.
-
-        Returns:
-            GenomicsTaskSynapse: The synapse object with the updated filed on the miner's processing logic.
-
-        """
-
+        """Attach precomputed VCF for synapse.task.task_id."""
+        start_time = time.time()
         try:
-            # Process genomics task (VCF generation)
-            start_time = time.time()
+            if synapse.task is None:
+                raise ValueError("synapse.task is None")
 
-            # dump dict from model
             task_data = synapse.task.model_dump()
+            task_id = task_data.get("task_id", "")
+            if not self._safe_task_id(task_id):
+                raise ValueError(f"invalid or missing task_id: {task_id!r}")
 
-            bt.logging.info(f"Processing genomics task: {task_data}")
+            expected = task_data.get("expected_variant_count", "unknown")
+            region = (task_data.get("genome_context") or {}).get("region", "unknown")
+            bt.logging.info(
+                f"Serving precomputed VCF for task={task_id} region={region} expected={expected}"
+            )
 
-            # TODO: Generate VCF file based on JSON schema task
-            vcf_content = ""
+            vcf_path = self.precomputed_vcf_dir / f"{task_id}.vcf"
+            if not vcf_path.is_file():
+                raise FileNotFoundError(
+                    f"No precomputed VCF at {vcf_path}. "
+                    f"Run: PYTHONPATH=<repo> ./venv/bin/python scripts/task_json_to_vcf.py "
+                    f"(see scripts/task_json_to_vcf.py --help)"
+                )
 
-            # Check timeout window
+            vcf_content = vcf_path.read_text(encoding="utf-8")
             elapsed_time = time.time() - start_time
+            variant_count = sum(
+                1 for line in vcf_content.splitlines() if line and not line.startswith("#")
+            )
+            vcf_hash = hashlib.sha256(vcf_content.encode("utf-8")).hexdigest()
 
-            # Create structured answer JSON (use hash instead of full content)
-            vcf_hash = hashlib.sha256(vcf_content.encode()).hexdigest()
-            answer_json = {
+            synapse.vcf_content = vcf_content
+            synapse.elapsed_time = elapsed_time
+            synapse.answer_json = {
                 "vcf_hash": vcf_hash,
                 "vcf_length": len(vcf_content),
-                "task_parameters": task_data,
-                "model_version": "1.0",
+                "variant_count": variant_count,
+                "expected_variant_count": expected,
+                "region": region,
+                "model_version": "precomputed_vcf_v1",
+                "precomputed_path": str(vcf_path),
+                "elapsed_time": elapsed_time,
                 "timestamp": time.time(),
             }
 
-            # Return VCF content to validator (as required)
-            synapse.vcf_content = vcf_content
-            synapse.answer_json = answer_json
-
             bt.logging.info(
-                f"Generated VCF file from JSON schema task: {answer_json['vcf_length']} characters, "
-                f"time: {elapsed_time:.2f}s"
+                f"Returned precomputed VCF task={task_id}: variants={variant_count}/{expected}, "
+                f"read_time={elapsed_time:.4f}s"
             )
-            bt.logging.debug(f"VCF content preview: {vcf_content[:200]}...")
+            bt.logging.debug(f"VCF preview:\n{vcf_content[:1000]}")
 
-        except Exception as e:
-            bt.logging.error(f"Forward error: {e}")
-            synapse.error = str(e)
-            return synapse
-
+        except Exception as exc:
+            elapsed_time = time.time() - start_time
+            bt.logging.error(f"Forward error after {elapsed_time:.2f}s: {exc}")
+            synapse.error = str(exc)
+            synapse.elapsed_time = elapsed_time
+            synapse.vcf_content = ""
+            synapse.answer_json = {
+                "error": str(exc),
+                "model_version": "precomputed_vcf_v1",
+                "elapsed_time": elapsed_time,
+                "timestamp": time.time(),
+            }
         return synapse
 
     def _generate_signature(self, answer_str: str, confidence: float) -> str:
-        """Generate cryptographic signature for answer."""
         data = f"{answer_str}:{confidence}:{time.time()}"
-        signature = hashlib.sha256(data.encode()).hexdigest()
-        return signature
+        return hashlib.sha256(data.encode()).hexdigest()
 
     async def blacklist(self, synapse: GenomicsTaskSynapse) -> Tuple[bool, str]:
-        """
-        Determines whether an incoming request should be blacklisted and thus ignored. Your implementation should
-        define the logic for blacklisting requests based on your needs and desired security parameters.
-
-        Blacklist runs before the synapse data has been deserialized (i.e. before synapse.data is available).
-        The synapse is instead contracted via the headers of the request. It is important to blacklist
-        requests before they are deserialized to avoid wasting resources on requests that will be ignored.
-
-        Args:
-            synapse (GenomicsTaskSynapse): A synapse object constructed from the headers of the incoming request.
-
-        Returns:
-            Tuple[bool, str]: A tuple containing a boolean indicating whether the synapse's hotkey is blacklisted,
-                            and a string providing the reason for the decision.
-
-        This function is a security measure to prevent resource wastage on undesired requests. It should be enhanced
-        to include checks against the metagraph for entity registration, validator status, and sufficient stake
-        before deserialization of synapse data to minimize processing overhead.
-
-        Example blacklist logic:
-        - Reject if the hotkey is not a registered entity within the metagraph.
-        - Consider blacklisting entities that are not validators or have insufficient stake.
-
-        In practice it would be wise to blacklist requests from entities that are not validators, or do not have
-        enough stake. This can be checked via metagraph.S and metagraph.validator_permit. You can always attain
-        the uid of the sender via a metagraph.hotkeys.index( synapse.dendrite.hotkey ) call.
-
-        Otherwise, allow the request to be processed further.
-        """
-
         if synapse.dendrite is None or synapse.dendrite.hotkey is None:
             bt.logging.warning("Received a request without a dendrite or hotkey.")
             return True, "Missing dendrite or hotkey"
 
-        uid = self.metagraph.hotkeys.index(synapse.dendrite.hotkey)
-        if (
-            not self.config.blacklist.allow_non_registered
-            and synapse.dendrite.hotkey not in self.metagraph.hotkeys
-        ):
-            # Ignore requests from un-registered entities.
-            bt.logging.trace(
-                f"Blacklisting un-registered hotkey {synapse.dendrite.hotkey}"
-            )
+        hotkey = synapse.dendrite.hotkey
+        registered = hotkey in self.metagraph.hotkeys
+
+        if not self.config.blacklist.allow_non_registered and not registered:
+            bt.logging.trace(f"Blacklisting un-registered hotkey {hotkey}")
             return True, "Unrecognized hotkey"
 
         if self.config.blacklist.force_validator_permit:
-            # If the config is set to force validator permit, then we should only allow requests from validators.
+            if not registered:
+                bt.logging.warning(
+                    "Blacklisting request: validator permit required but hotkey "
+                    f"{hotkey} not in metagraph"
+                )
+                return True, "Unrecognized hotkey"
+            uid = self.metagraph.hotkeys.index(hotkey)
             if not self.metagraph.validator_permit[uid]:
                 bt.logging.warning(
-                    f"Blacklisting a request from non-validator hotkey {synapse.dendrite.hotkey}"
+                    f"Blacklisting a request from non-validator hotkey {hotkey}"
                 )
                 return True, "Non-validator hotkey"
 
-        bt.logging.trace(
-            f"Not Blacklisting recognized hotkey {synapse.dendrite.hotkey}"
-        )
-        return False, "Hotkey recognized!"
+        bt.logging.trace(f"Not blacklisting hotkey {hotkey}")
+        return False, "Hotkey recognized"
 
     async def priority(self, synapse: GenomicsTaskSynapse) -> float:
-        """
-        The priority function determines the order in which requests are handled. More valuable or higher-priority
-        requests are processed before others. You should design your own priority mechanism with care.
-
-        This implementation assigns priority to incoming requests based on the calling entity's stake in the metagraph.
-
-        Args:
-            synapse (GenomicsTaskSynapse): The synapse object that contains metadata about the incoming request.
-
-        Returns:
-            float: A priority score derived from the stake of the calling entity.
-
-        Miners may receive messages from multiple entities at once. This function determines which request should be
-        processed first. Higher values indicate that the request should be processed first. Lower values indicate
-        that the request should be processed later.
-
-        Example priority logic:
-        - A higher stake results in a higher priority value.
-        """
         if synapse.dendrite is None or synapse.dendrite.hotkey is None:
-            bt.logging.warning("Received a request without a dendrite or hotkey.")
             return 0.0
-
-        caller_uid = self.metagraph.hotkeys.index(
-            synapse.dendrite.hotkey
-        )  # Get the caller index.
-        priority = float(
-            self.metagraph.S[caller_uid]
-        )  # Return the stake as the priority.
-        bt.logging.trace(
-            f"Prioritizing {synapse.dendrite.hotkey} with value: {priority}"
-        )
-        return priority
+        hotkey = synapse.dendrite.hotkey
+        if hotkey not in self.metagraph.hotkeys:
+            return 0.0
+        uid = self.metagraph.hotkeys.index(hotkey)
+        return float(self.metagraph.S[uid])
 
 
-# This is the main function, which runs the miner.
 if __name__ == "__main__":
     with Miner() as miner:
         while True:

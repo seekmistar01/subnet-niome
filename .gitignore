@@ -164,6 +164,14 @@ data/
 wandb/
 vcfs/
 
+# Large local reference genome + BWA indices (download separately; GitHub rejects >100MiB blobs)
+references/
+
+# Miner/debug work outputs (FASTQ, BAM, pileups)
+work/
+
+niome_reference_miner_patch/*.fa
+
 # Editors
 .vscode/settings.json
 .idea
